@@ -93,3 +93,70 @@ Map.addLayer(dNBR, {
   min: -0.2, max: 0.8,
   palette: ['1a9850', 'ffffbf', 'fdae61', 'd73027', '7b3294']
 }, 'dNBR');
+
+// ===== 3. HISTOGRAMA Y UMBRALES =====
+print(ui.Chart.image.histogram({
+  image: dNBR, region: aoi, scale: ESCALA, maxBuckets: 255,
+  minBucketWidth: 0.01, maxPixels: 1e9
+}).setOptions({title: 'Histograma de dNBR', hAxis: {title: 'dNBR'}}));
+
+// Otsu: maximiza la varianza entre las dos clases
+function otsu(histograma) {
+  histograma = ee.Dictionary(histograma);
+  var cuentas = ee.Array(histograma.get('histogram'));
+  var medias = ee.Array(histograma.get('bucketMeans'));
+  var n = medias.length().get([0]);
+  var total = cuentas.reduce(ee.Reducer.sum(), [0]).get([0]);
+  var suma = medias.multiply(cuentas).reduce(ee.Reducer.sum(), [0]).get([0]);
+  var media = suma.divide(total);
+  var varEntre = ee.List.sequence(1, n.subtract(1)).map(function (i) {
+    var cA = cuentas.slice(0, 0, i);
+    var nA = cA.reduce(ee.Reducer.sum(), [0]).get([0]);
+    var mA = medias.slice(0, 0, i).multiply(cA)
+      .reduce(ee.Reducer.sum(), [0]).get([0]).divide(nA.max(1));
+    var nB = total.subtract(nA);
+    var mB = suma.subtract(nA.multiply(mA)).divide(nB.max(1));
+    return nA.multiply(mA.subtract(media).pow(2))
+      .add(nB.multiply(mB.subtract(media).pow(2)));
+  });
+  // El corte se sitúa entre los centros de los dos intervalos contiguos.
+  var cortes = medias.slice(0, 0, n.subtract(1))
+    .add(medias.slice(0, 1, n)).divide(2);
+  return cortes.sort(ee.Array(varEntre)).get([-1]);
+}
+
+var hist = dNBR.reduceRegion({
+  reducer: ee.Reducer.histogram(255, 0.01), geometry: aoi,
+  crs: CRS, scale: ESCALA, maxPixels: 1e10, tileScale: 4
+}).get('dNBR');
+// Sin histograma o con menos de dos intervalos, Otsu no es aplicable.
+var h = ee.Dictionary(ee.Algorithms.If(hist, hist,
+  {histogram: [], bucketMeans: []}));
+var otsuValido = ee.List(h.get('histogram')).size().gte(2);
+var hSeguro = ee.Dictionary(ee.Algorithms.If(otsuValido, h,
+  {histogram: [1, 1], bucketMeans: [0, 0.2]}));
+var umbral = ee.Number(ee.Algorithms.If(otsuValido, otsu(hSeguro), UMBRAL_BIBLIO));
+print('Otsu disponible (si no, se usa bibliografía):', otsuValido);
+
+// Superficie en hectáreas de una máscara binaria
+var HA = ee.Image.pixelArea().divide(1e4);
+function ha(mascara, region) {
+  var area = mascara.unmask(0, false).clip(aoi).multiply(HA).rename('ha');
+  var valor = area.reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: region || aoi,
+    crs: CRS, scale: ESCALA, maxPixels: 1e10, tileScale: 4
+  }).get('ha');
+  return ee.Number(ee.Algorithms.If(valor, valor, 0));
+}
+
+var quemadoBiblio = dNBR.gte(UMBRAL_BIBLIO);
+var quemadoOtsu = dNBR.gte(umbral);
+print('Umbral bibliográfico:', UMBRAL_BIBLIO);
+print('Umbral de Otsu:', umbral);
+print('Hectáreas con bibliografía:', ha(quemadoBiblio));
+print('Hectáreas con Otsu:', ha(quemadoOtsu));
+
+// 1: solo bibliografía, 2: solo Otsu, 3: ambos
+Map.addLayer(quemadoBiblio.add(quemadoOtsu.multiply(2)).selfMask(),
+  {min: 1, max: 3, palette: ['ff9900', '0000ff', '008000']},
+  'Umbrales: naranja bibliografía, azul Otsu, verde ambos', false);
