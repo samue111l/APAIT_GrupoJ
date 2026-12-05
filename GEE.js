@@ -160,3 +160,78 @@ print('Hectáreas con Otsu:', ha(quemadoOtsu));
 Map.addLayer(quemadoBiblio.add(quemadoOtsu.multiply(2)).selfMask(),
   {min: 1, max: 3, palette: ['ff9900', '0000ff', '008000']},
   'Umbrales: naranja bibliografía, azul Otsu, verde ambos', false);
+
+// ===== 4. LIMPIEZA Y MÁSCARAS =====
+// Límite inferior para que todo píxel quemado tenga clase de severidad.
+// Confirmar esta decisión con el histograma y la validación.
+var umbralFinal = umbral.max(UMBRAL_BIBLIO);
+print('Umbral aplicado:', umbralFinal);
+var bruta = dNBR.gte(umbralFinal).unmask(0).clip(aoi);
+var moda = bruta.focalMode({radius: 1, kernelType: 'square', units: 'pixels'});
+
+var aguaPerm = ee.Image('JRC/GSW1_4/GlobalSurfaceWater')
+  .select('occurrence').gt(AGUA_PERMANENTE).unmask(0);
+var wc = ee.ImageCollection('ESA/WorldCover/v200').first().select('Map').clip(aoi);
+var combustible = wc.eq(10).or(wc.eq(20)).or(wc.eq(30)).or(wc.eq(40));
+
+// Excluir agua, coberturas no seleccionadas y dNBR inferior a 0.10
+var candidatos = moda.and(quemadoBiblio).and(aguaPerm.not())
+  .and(combustible).and(valido).unmask(0).clip(aoi);
+
+// Eliminar grupos de menos de 25 píxeles (1 ha a 20 m)
+var tam = candidatos.selfMask().connectedPixelCount({maxSize: 100, eightConnected: true});
+var afectado = candidatos.updateMask(tam.gte(MIN_PIXELES)).unmask(0)
+  .updateMask(valido).rename('afectado').toByte().clip(aoi);
+
+var haTotal = ha(afectado);
+print('Hectáreas antes de limpiar:', ha(bruta));
+print('Hectáreas tras filtro de moda (zona válida):', ha(moda.and(valido)));
+print('Hectáreas tras máscaras:', ha(candidatos));
+print('SUPERFICIE TOTAL AFECTADA (ha):', haTotal);
+Map.addLayer(afectado.selfMask(), {palette: ['a50026']}, 'Afectado final', false);
+// Si hay detecciones cerca del borde, revisar si el AOI corta la cicatriz.
+var borde = aoi.difference(aoi.buffer(-100, 1), 1);
+print('Hectáreas detectadas en los 100 m interiores del borde:', ha(afectado, borde));
+
+// ===== 5. SEVERIDAD (USGS) =====
+// Solo se clasifica la severidad de los píxeles detectados; Otsu puede
+// excluir parte de la clase baja (y otras si su valor es mayor).
+var severidad = dNBR.multiply(0)
+  .where(dNBR.gte(0.10), 1).where(dNBR.gte(0.27), 2)
+  .where(dNBR.gte(0.44), 3).where(dNBR.gte(0.66), 4)
+  .updateMask(afectado).rename('severidad').toByte();
+var PALETA = ['fee08b', 'fdae61', 'f46d43', 'a50026'];
+var NOMBRES_SEV = ['Baja', 'Moderada-baja', 'Moderada-alta', 'Alta'];
+Map.addLayer(severidad.selfMask(), {min: 1, max: 4, palette: PALETA}, 'Severidad');
+
+// ===== 6. SUPERFICIES =====
+function grafico(tabla, x, titulo) {
+  print(tabla);
+  print(ui.Chart.feature.byFeature(tabla, x, ['ha'])
+    .setChartType('ColumnChart').setOptions({title: titulo,
+      legend: {position: 'none'}, vAxis: {title: 'ha'}}));
+}
+
+var haSev = ee.FeatureCollection([1, 2, 3, 4].map(function (c) {
+  return ee.Feature(null, {clase: NOMBRES_SEV[c - 1], ha: ha(severidad.eq(c))});
+}));
+grafico(haSev, 'clase', 'Hectáreas por severidad');
+
+var CODIGOS_WC = [10, 20, 30, 40];
+var NOMBRES_WC = ['Árboles', 'Matorral', 'Pastizal', 'Cultivos'];
+var haWC = ee.FeatureCollection(CODIGOS_WC.map(function (c, i) {
+  return ee.Feature(null, {cobertura: NOMBRES_WC[i], ha: ha(afectado.and(wc.eq(c)))});
+}));
+grafico(haWC, 'cobertura', 'Hectáreas por cobertura (WorldCover 2021)');
+
+var provincias = ee.FeatureCollection('FAO/GAUL/2015/level2').filterBounds(aoi);
+// El AOI ampliado puede tocar otras provincias: se muestran todas las intersectadas.
+var haProv = provincias.map(function (f) {
+  var region = f.geometry().intersection(aoi, 1);
+  return ee.Feature(null, {provincia: f.get('ADM2_NAME'), ha: ha(afectado, region)});
+});
+grafico(haProv, 'provincia', 'Hectáreas por provincia');
+
+print('Suma por severidad (ha):', haSev.aggregate_sum('ha'));
+print('Suma por cobertura (ha):', haWC.aggregate_sum('ha'));
+print('Suma por provincia (ha):', haProv.aggregate_sum('ha'));
