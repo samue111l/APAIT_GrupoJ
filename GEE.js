@@ -235,3 +235,17 @@ grafico(haProv, 'provincia', 'Hectáreas por provincia');
 print('Suma por severidad (ha):', haSev.aggregate_sum('ha'));
 print('Suma por cobertura (ha):', haWC.aggregate_sum('ha'));
 print('Suma por provincia (ha):', haProv.aggregate_sum('ha'));
+
+// ===== 7. LEYENDA =====
+var leyenda = ui.Panel({style: {position: 'bottom-left', padding: '8px 12px'}});
+leyenda.add(ui.Label('Severidad (dNBR) - Sentinel-2 L2A', {fontWeight: 'bold'}));
+leyenda.add(ui.Label('Resolución de análisis: ' + ESCALA + ' m'));
+leyenda.add(ui.Label('PRE: ' + PRE.join(' a ') + ' (fin exclusivo)'));
+leyenda.add(ui.Label('POST: ' + POST.join(' a ') + ' (fin exclusivo)'));
+NOMBRES_SEV.forEach(function (nombre, i) {
+  leyenda.add(ui.Panel([
+    ui.Label('', {backgroundColor: '#' + PALETA[i], padding: '8px'}),
+    ui.Label(nombre)
+  ], ui.Panel.Layout.flow('horizontal')));
+});
+Map.add(leyenda);
