@@ -249,3 +249,110 @@ NOMBRES_SEV.forEach(function (nombre, i) {
   ], ui.Panel.Layout.flow('horizontal')));
 });
 Map.add(leyenda);
+
+// ===== 8. VALIDACIÓN =====
+// Las rutas están al principio del script. Sin assets no hay validación real.
+
+// 8a. Comparación con EFFIS o Copernicus EMS
+if (ASSET_PERIMETRO) {
+  var perimetro = ee.FeatureCollection(ASSET_PERIMETRO);
+  var geomRef = perimetro.geometry();
+  var haRefTotal = geomRef.area(1).divide(1e4);
+  var haRefAOI = geomRef.intersection(aoi, 1).area(1).divide(1e4);
+  print('Perímetro completo (ha geométricas):', haRefTotal);
+  print('Perímetro fuera del AOI (ha geométricas):', haRefTotal.subtract(haRefAOI));
+  var refCompleta = ee.Image(0).byte().paint(perimetro, 1).clip(aoi);
+  var ref = refCompleta.updateMask(valido);
+  var haRefRaster = ha(refCompleta);
+  print('Perímetro con datos válidos PRE/POST (%):',
+    ee.Number(ee.Algorithms.If(haRefRaster.gt(0),
+      ha(ref).divide(haRefRaster.max(1e-9)).multiply(100), 0)));
+  Map.addLayer(ee.Image().paint(perimetro, 0, 2), {palette: ['00ffff']}, 'Perímetro de referencia');
+  print('Hectáreas de referencia en zona válida:', ha(ref));
+  // El perímetro no se usa para limitar la detección: se conserva como referencia.
+  var acuerdo = ha(afectado.and(ref));
+  var soloMapa = ha(afectado.and(ref.not()));
+  var soloRef = ha(afectado.not().and(ref));
+  print('Hectáreas en acuerdo:', acuerdo);
+  print('Hectáreas solo en nuestro mapa:', soloMapa);
+  print('Hectáreas solo en referencia:', soloRef);
+
+  // IoU: superficie de intersección dividida por la superficie de unión.
+  var union = acuerdo.add(soloMapa).add(soloRef);
+  print('IoU (%):', ee.Algorithms.If(union.gt(0),
+    acuerdo.divide(union.max(1e-9)).multiply(100), 'No aplicable (unión vacía)'));
+
+  // 1: solo nuestro mapa, 2: solo referencia, 3: ambos.
+  var comparacionRef = afectado.add(ref.multiply(2)).selfMask();
+  Map.addLayer(comparacionRef,
+    {min: 1, max: 3, palette: ['ff9900', '00ffff', '008000']},
+    'Validación: naranja solo mapa, cian solo referencia, verde ambos', false);
+} else {
+  print('Pendiente: asset del perímetro de referencia');
+}
+
+// 8b. Puntos independientes: clase 0 = no quemado, 1 = quemado
+if (ASSET_PUNTOS) {
+  var puntos = ee.FeatureCollection(ASSET_PUNTOS).filterBounds(aoi);
+  var muestra = afectado.addBands(dNBR)
+    .addBands(quemadoBiblio.rename('biblio').toByte())
+    .addBands(quemadoOtsu.rename('otsu').toByte())
+    .sampleRegions({collection: puntos, properties: ['clase'],
+      projection: ee.Projection(CRS), scale: ESCALA, geometries: true});
+  print('Puntos válidos por clase:', muestra.aggregate_histogram('clase'));
+  print('Puntos descartados por falta de datos:', puntos.size().subtract(muestra.size()));
+  var matriz = muestra.errorMatrix('clase', 'afectado', [0, 1]);
+  print('Matriz de confusión:', matriz);
+  print('Exactitud global:', matriz.accuracy());
+  print('Exactitud del productor:', matriz.producersAccuracy());
+  print('Exactitud del usuario:', matriz.consumersAccuracy());
+
+  // Comparación de los tres métodos con los mismos puntos independientes.
+  // No ajustar el umbral con estos puntos si se usan para la validación final.
+  print('Matriz bibliografía sin limpieza:', muestra.errorMatrix('clase', 'biblio', [0, 1]));
+  print('Matriz Otsu sin limpieza:', muestra.errorMatrix('clase', 'otsu', [0, 1]));
+
+  // Falso positivo: no quemado en referencia, quemado en el mapa.
+  var falsosPositivos = muestra.filter(ee.Filter.eq('clase', 0))
+    .filter(ee.Filter.eq('afectado', 1));
+  var falsosNegativos = muestra.filter(ee.Filter.eq('clase', 1))
+    .filter(ee.Filter.eq('afectado', 0));
+  print('Falsos positivos:', falsosPositivos.size());
+  print('Falsos negativos:', falsosNegativos.size());
+  Map.addLayer(falsosPositivos, {color: 'ff9900'}, 'Falsos positivos', false);
+  Map.addLayer(falsosNegativos, {color: '00ffff'}, 'Falsos negativos', false);
+  // Control de posibles cambios estacionales en los puntos no quemados.
+  print('dNBR mediano en puntos no quemados:',
+    muestra.filter(ee.Filter.eq('clase', 0))
+      .reduceColumns(ee.Reducer.median(), ['dNBR']).get('median'));
+} else {
+  print('Pendiente: asset de puntos de validación fotointerpretados');
+}
+
+// 8c. MODIS MCD64A1: disponibilidad y superficie a su resolución nativa
+var modis = ee.ImageCollection('MODIS/061/MCD64A1').filterBounds(aoi);
+var julio = modis.filterDate('2026-07-01', '2026-08-01');
+var agosto = modis.filterDate('2026-08-01', '2026-09-01');
+print('MODIS - julio 2026:', julio.size());
+print('MODIS - agosto 2026:', agosto.size());
+var periodoModis = julio.merge(agosto).select('BurnDate');
+// BurnDate es el día del año; 0 significa no quemado.
+var primerDia = ee.Date(PRE[1]).getRelative('day', 'year').add(1);
+var ultimoDia = ee.Date(POST[1]).getRelative('day', 'year').add(1);
+periodoModis.size().evaluate(function (n, error) {
+  if (error || !n) {
+    print('MODIS no disponible o consulta fallida:', error || 'sin imágenes');
+    return;
+  }
+  var proyMODIS = ee.Image(periodoModis.first()).projection();
+  var quemadoMODIS = periodoModis.map(function (img) {
+    return img.gte(primerDia).and(img.lt(ultimoDia));
+  }).max().clip(aoi);
+  var areaMODIS = quemadoMODIS.multiply(HA).rename('ha').reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: aoi, crs: proyMODIS,
+    scale: proyMODIS.nominalScale(), maxPixels: 1e9
+  }).get('ha');
+  print('MODIS: ha detectadas en AOI (meses disponibles, resolución nativa):', areaMODIS);
+  print('Sentinel-2: ha detectadas en AOI (20 m):', haTotal);
+  Map.addLayer(quemadoMODIS.selfMask(), {palette: ['00ffff']}, 'MODIS área quemada', false);
+});
